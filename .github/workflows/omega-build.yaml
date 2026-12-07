@@ -1,0 +1,142 @@
+# Modified by Omega Technology Group, Inc, 2026
+name: omega-build
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build. Empty means this ref."
+        required: false
+        default: ""
+  push:
+    branches:
+      - 'omega/**'
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+-omega.[0-9]+'
+
+jobs:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-22.04
+    steps:
+      # This job stays on the workflow commit. inputs.ref can be a tag
+      # that does not contain tools/secret-scan.py.
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+
+      - name: Fetch origin/master
+        run: git fetch origin +refs/heads/master:refs/remotes/origin/master
+
+      - name: Scan added lines for addresses and secrets
+        run: python3 tools/secret-scan.py
+
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Install toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: "1.90"
+          override: true
+          default: true
+          profile: minimal
+
+      - name: Test
+        run: cargo test
+
+  build:
+    name: Build - ${{ matrix.job.name }}
+    needs: test
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              name: "amd64",
+              target: "x86_64-unknown-linux-musl",
+            }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.sha }}
+          submodules: recursive
+
+      - name: Install toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: "1.90"
+          override: true
+          default: true
+          components: rustfmt
+          profile: minimal
+          target: ${{ matrix.job.target }}
+
+      - name: Build
+        uses: actions-rs/cargo@v1
+        with:
+          command: build
+          args: --release --all-features --target=${{ matrix.job.target }}
+          use-cross: true  
+
+      - name: Exec chmod
+        run: chmod -v a+x target/${{ matrix.job.target }}/release/*
+
+      - name: SHA-256
+        run: |
+          cd target/${{ matrix.job.target }}/release
+          sha256sum hbbs hbbr rustdesk-utils | tee SHA256SUMS
+
+      - name: Publish Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-linux-${{ matrix.job.name }}
+          path: |
+            target/${{ matrix.job.target }}/release/hbbr
+            target/${{ matrix.job.target }}/release/hbbs
+            target/${{ matrix.job.target }}/release/rustdesk-utils
+            target/${{ matrix.job.target }}/release/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [build, secret-scan]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binaries-linux-amd64
+          path: dist
+
+      - name: Pack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+          cd dist
+          zip rustdesk-server-linux-amd64-omega.zip hbbs hbbr rustdesk-utils SHA256SUMS
+          sha256sum rustdesk-server-linux-amd64-omega.zip | tee rustdesk-server-linux-amd64-omega.zip.sha256
+
+      - name: Publish
+        uses: softprops/action-gh-release@v1
+        with:
+          draft: false
+          files: |
+            dist/rustdesk-server-linux-amd64-omega.zip
+            dist/rustdesk-server-linux-amd64-omega.zip.sha256
