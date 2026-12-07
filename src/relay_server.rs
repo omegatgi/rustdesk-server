@@ -1,3 +1,4 @@
+// Modified by Omega Technology Group, Inc, 2026
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
@@ -31,7 +32,8 @@ use std::{
 type Usage = (usize, usize, usize, usize);
 
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
+    static ref PEERS: Mutex<HashMap<String, (Box<dyn StreamTrait>, bool, SocketAddr)>> =
+        Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -47,6 +49,9 @@ const BLOCKLIST_FILE: &str = "blocklist.txt";
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start(port: &str, key: &str) -> ResultType<()> {
+    // Refuse to start before the listener task is created. Not inside the rebind loop.
+    crate::allowlist::init()?;
+    crate::allowlist::spawn_sighup_reload()?;
     let key = get_server_sk(key);
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
@@ -400,16 +405,19 @@ async fn make_pair(
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
         let callback = |req: &Request, response: Response| {
-            let headers = req.headers();
-            let real_ip = headers
-                .get("X-Real-IP")
-                .or_else(|| headers.get("X-Forwarded-For"))
-                .and_then(|header_value| header_value.to_str().ok());
-            if let Some(ip) = real_ip {
-                if ip.contains('.') {
-                    addr = format!("{ip}:0").parse().unwrap_or(addr);
-                } else {
-                    addr = format!("[{ip}]:0").parse().unwrap_or(addr);
+            // A client-supplied address counts only from a proxy on this host.
+            if hbb_common::try_into_v4(addr).ip().is_loopback() {
+                let headers = req.headers();
+                let real_ip = headers
+                    .get("X-Real-IP")
+                    .or_else(|| headers.get("X-Forwarded-For"))
+                    .and_then(|header_value| header_value.to_str().ok());
+                if let Some(ip) = real_ip {
+                    if ip.contains('.') {
+                        addr = format!("{ip}:0").parse().unwrap_or(addr);
+                    } else {
+                        addr = format!("[{ip}]:0").parse().unwrap_or(addr);
+                    }
                 }
             }
             Ok(response)
@@ -432,8 +440,24 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
-                    if let Some(peer) = peer.as_mut() {
+                    // Drop the guard before the branch. An if-let scrutinee
+                    // keeps the lock through the else insert and the relay.
+                    let entry = PEERS.lock().await.remove(&rf.uuid);
+                    if let Some((mut peer, first_ok, first_addr)) = entry {
+                        let second_ok = crate::allowlist::is_allowed(addr);
+                        if !first_ok && !second_ok {
+                            crate::allowlist::log_decision(addr, "hbbr pair", false);
+                            if first_addr.ip() != addr.ip() {
+                                crate::allowlist::log_decision(first_addr, "hbbr pair", false);
+                            }
+                            return;
+                        }
+                        if first_ok {
+                            crate::allowlist::log_decision(first_addr, "hbbr pair", true);
+                        }
+                        if second_ok && (!first_ok || first_addr.ip() != addr.ip()) {
+                            crate::allowlist::log_decision(addr, "hbbr pair", true);
+                        }
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
@@ -442,7 +466,8 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             stream.set_raw();
                             log::info!("Both are raw");
                         }
-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
+                        if let Err(err) =
+                            relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
@@ -451,7 +476,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
+                        let ok = crate::allowlist::is_allowed(addr);
+                        PEERS
+                            .lock()
+                            .await
+                            .insert(rf.uuid.clone(), (Box::new(stream), ok, addr));
                         sleep(30.).await;
                         PEERS.lock().await.remove(&rf.uuid);
                     }
@@ -644,4 +673,131 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     fn set_raw(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamTrait;
+    use async_speed_limit::Limiter;
+    use async_trait::async_trait;
+    use hbb_common::bytes::{Bytes, BytesMut};
+    use hbb_common::protobuf::Message;
+    use hbb_common::rendezvous_proto::*;
+    use hbb_common::tokio::{self, time::timeout};
+    use hbb_common::ResultType;
+    use std::io::Error;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    struct Scripted {
+        first: Option<BytesMut>,
+        hold: bool,
+    }
+
+    #[async_trait]
+    impl StreamTrait for Scripted {
+        async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
+            if let Some(msg) = self.first.take() {
+                return Some(Ok(msg));
+            }
+            if self.hold {
+                std::future::pending().await
+            } else {
+                None
+            }
+        }
+
+        async fn send_raw(&mut self, _bytes: Bytes) -> ResultType<()> {
+            Ok(())
+        }
+
+        fn is_ws(&self) -> bool {
+            false
+        }
+
+        fn set_raw(&mut self) {}
+    }
+
+    fn relay_bytes(uuid: &str) -> BytesMut {
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(RequestRelay {
+            uuid: uuid.to_owned(),
+            ..Default::default()
+        });
+        BytesMut::from(msg.write_to_bytes().unwrap().as_slice())
+    }
+
+    // The old if-let held PEERS across the else insert (self-deadlock) and
+    // across relay(). Loopback is always allowed, so this does not touch
+    // TECH_ALLOWLIST_FILE or the allowlist tests' global state.
+    #[tokio::test]
+    async fn pair_does_not_hold_peers_lock() {
+        let uuid = format!("lockcheck-{}", std::process::id());
+        let addr = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 9));
+        let limiter = Limiter::new(1024. * 1024.);
+        let first = tokio::spawn(super::make_pair_(
+            Scripted {
+                first: Some(relay_bytes(&uuid)),
+                hold: true,
+            },
+            addr,
+            "",
+            limiter.clone(),
+        ));
+        let inserted = timeout(Duration::from_secs(2), async {
+            loop {
+                if super::PEERS.lock().await.contains_key(&uuid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let mut second = None;
+        let mut removed = Ok(());
+        let mut locked = Ok(());
+        if inserted.is_ok() {
+            second = Some(tokio::spawn(super::make_pair_(
+                Scripted {
+                    first: Some(relay_bytes(&uuid)),
+                    hold: true,
+                },
+                SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 10)),
+                "",
+                limiter,
+            )));
+            removed = timeout(Duration::from_secs(2), async {
+                loop {
+                    if !super::PEERS.lock().await.contains_key(&uuid) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            if removed.is_ok() {
+                locked = timeout(Duration::from_secs(1), async {
+                    let _guard = super::PEERS.lock().await;
+                })
+                .await;
+            }
+        }
+        first.abort();
+        if let Some(task) = second {
+            task.abort();
+        }
+        super::PEERS.lock().await.remove(&uuid);
+        assert!(
+            inserted.is_ok(),
+            "PEERS lock held across the first insert"
+        );
+        assert!(
+            removed.is_ok(),
+            "second side did not take the waiting peer"
+        );
+        assert!(
+            locked.is_ok(),
+            "PEERS lock held through the relayed session"
+        );
+    }
 }

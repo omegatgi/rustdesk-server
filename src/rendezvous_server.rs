@@ -1,3 +1,4 @@
+// Modified by Omega Technology Group, Inc, 2026
 use crate::common::*;
 use crate::peer::*;
 use hbb_common::{
@@ -100,6 +101,9 @@ enum LoopFailure {
 impl RendezvousServer {
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
+        // Refuse to start before any listener is bound.
+        crate::allowlist::init()?;
+        crate::allowlist::spawn_sighup_reload()?;
         let (key, sk) = Self::get_server_sk(key);
         let nat_port = port - 1;
         let ws_port = port + 2;
@@ -491,6 +495,9 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                    if !crate::allowlist::decide(addr, "hbbs relay") {
+                        return false;
+                    }
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
@@ -681,6 +688,14 @@ impl RendezvousServer {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        if !crate::allowlist::decide(addr, "hbbs punch") {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -1152,16 +1167,19 @@ impl RendezvousServer {
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
-                let headers = req.headers();
-                let real_ip = headers
-                    .get("X-Real-IP")
-                    .or_else(|| headers.get("X-Forwarded-For"))
-                    .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
-                    if ip.contains('.') {
-                        addr = format!("{ip}:0").parse().unwrap_or(addr);
-                    } else {
-                        addr = format!("[{ip}]:0").parse().unwrap_or(addr);
+                // A client-supplied address counts only from a proxy on this host.
+                if try_into_v4(addr).ip().is_loopback() {
+                    let headers = req.headers();
+                    let real_ip = headers
+                        .get("X-Real-IP")
+                        .or_else(|| headers.get("X-Forwarded-For"))
+                        .and_then(|header_value| header_value.to_str().ok());
+                    if let Some(ip) = real_ip {
+                        if ip.contains('.') {
+                            addr = format!("{ip}:0").parse().unwrap_or(addr);
+                        } else {
+                            addr = format!("[{ip}]:0").parse().unwrap_or(addr);
+                        }
                     }
                 }
                 Ok(response)
